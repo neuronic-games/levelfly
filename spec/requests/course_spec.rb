@@ -687,11 +687,40 @@ RSpec.describe 'Courses' do
     let(:url) { url_for(controller: 'course', action: :duplicate) }
     let(:params) { { id: course_one.id } }
 
+    let!(:forum) { create(:course, :forum, course_id: course_one.id, owner: profile_one) }
+    let!(:forum_two) { create(:course, :forum, course_id: course_one.id, owner: profile_one) }
+
+    let!(:course_message) do
+      create(:message, target_id: course_one.id, target_type: course_one.parent_type,
+                       starred: true, profile: profile_one)
+    end
+    let!(:forum_post) do
+      create(:message, target_id: forum.id, target_type: Course.parent_type_forum,
+                       parent_id: forum.id, parent_type: Course.parent_type_forum,
+                       starred: true, profile: profile_one)
+    end
+    let!(:forum_two_post) do
+      create(:message, target_id: forum_two.id, target_type: Course.parent_type_forum,
+                       parent_id: forum_two.id, parent_type: Course.parent_type_forum,
+                       starred: true, profile: profile_one)
+    end
+
     before do
-      forum = create(:course, :forum, course_id: course_one.id, owner: profile_one)
       create(:participant, target: forum, target_type: 'Course', profile: profile_one,
                            profile_type: 'M')
-      create(:message, target_id: course_one.id, target_type: course_one.parent_type, starred: true, profile: profile_one)
+      create(:participant, target: forum_two, target_type: 'Course', profile: profile_one,
+                           profile_type: 'M')
+
+      # These messages shouldn't be duplicated
+      create(:message, target_id: forum.id, target_type: Course.parent_type_forum,
+                       parent_id: forum.id, parent_type: Course.parent_type_forum,
+                       starred: false, profile: profile_one)
+      create(:message, target_id: forum.id, target_type: Course.parent_type_forum,
+                       parent_id: forum.id, parent_type: Course.parent_type_forum,
+                       starred: true, archived: true, profile: profile_one)
+      create(:message, target_id: forum.id, target_type: Course.parent_type_forum,
+                       parent_id: forum.id, parent_type: Course.parent_type_forum,
+                       starred: true, profile: profile_two)
     end
 
     it 'redirects to login if unauthenticated' do
@@ -707,7 +736,7 @@ RSpec.describe 'Courses' do
            params: params
 
       expect(response).to have_http_status(:unauthorized)
-      expect(Course.count).to eq(2)
+      expect(Course.count).to eq(3)
     end
 
     it 'duplicates course' do
@@ -721,13 +750,60 @@ RSpec.describe 'Courses' do
       expect(response).to have_http_status(:ok)
       course_one.reload
       duplicate = Course.find_by!(:name => "#{course_one.name} COPY")
-      expect(duplicate).not_to be(nil)
-      expect(Course.count).to eq(4)
-      expect(Message.count).to eq(2)
+      expect(duplicate).not_to be_nil
+
+      expect(Course.count).to eq(6)
+      expect(Message.count).to eq(9) # 6 originals, 3 duplicates
+
       expect(course_one.messages.count).to eq(1)
       expect(duplicate.messages.count).to eq(1)
-      expect(duplicate.messages.first.parent_id).to eq(duplicate.id)
-      expect(duplicate.messages.first.message_viewers.count).to eq(1)
+
+      duplicate_course_message = duplicate.messages.first
+      expect(duplicate_course_message.parent_id).to eq(duplicate.id)
+      expect(duplicate_course_message.target_id).to eq(duplicate.id)
+      expect(duplicate_course_message.parent_type).to eq(Course.parent_type_course)
+      expect(duplicate_course_message.target_type).to eq(Course.parent_type_course)
+      expect(duplicate_course_message.content).to eq(course_message.content)
+      expect(duplicate_course_message.profile_id).to eq(profile_one.id)
+      expect(duplicate_course_message.id).not_to eq(course_message.id)
+      expect(duplicate_course_message.message_viewers.count).to eq(1)
+      expect(duplicate_course_message.message_viewers.first.viewer_profile_id).to eq(profile_one.id)
+      expect(duplicate_course_message.message_viewers.first.poster_profile_id).to eq(profile_one.id)
+
+      expect(duplicate.forums.count).to eq(2)
+
+      duplicate_forum = duplicate.forums.find_by!(name: forum.name)
+      expect(duplicate_forum.messages.map(&:content)).to eq([forum_post.content])
+
+      duplicate_forum_message = duplicate_forum.messages.first
+      expect(duplicate_forum_message.parent_id).to eq(duplicate_forum.id)
+      expect(duplicate_forum_message.target_id).to eq(duplicate_forum.id)
+      expect(duplicate_forum_message.parent_type).to eq(Course.parent_type_forum)
+      expect(duplicate_forum_message.target_type).to eq(Course.parent_type_forum)
+      expect(duplicate_forum_message.starred).to be true
+      expect(duplicate_forum_message.content).to eq(forum_post.content)
+      expect(duplicate_forum_message.profile_id).to eq(profile_one.id)
+      expect(duplicate_forum_message.id).not_to eq(forum_post.id)
+      expect(duplicate_forum_message.message_viewers.count).to eq(1)
+      expect(duplicate_forum_message.message_viewers.first.viewer_profile_id).to eq(profile_one.id)
+      expect(duplicate_forum_message.message_viewers.first.poster_profile_id).to eq(profile_one.id)
+
+      duplicate_forum_two = duplicate.forums.find_by!(name: forum_two.name)
+      expect(duplicate_forum_two).not_to eq(duplicate_forum)
+      expect(duplicate_forum_two.messages.map(&:content)).to eq([forum_two_post.content])
+
+      duplicate_forum_two_message = duplicate_forum_two.messages.first
+      expect(duplicate_forum_two_message.parent_id).to eq(duplicate_forum_two.id)
+      expect(duplicate_forum_two_message.target_id).to eq(duplicate_forum_two.id)
+      expect(duplicate_forum_two_message.parent_type).to eq(Course.parent_type_forum)
+      expect(duplicate_forum_two_message.target_type).to eq(Course.parent_type_forum)
+      expect(duplicate_forum_two_message.starred).to be true
+      expect(duplicate_forum_two_message.content).to eq(forum_two_post.content)
+      expect(duplicate_forum_two_message.profile_id).to eq(profile_one.id)
+      expect(duplicate_forum_two_message.id).not_to eq(forum_two_post.id)
+      expect(duplicate_forum_two_message.message_viewers.count).to eq(1)
+      expect(duplicate_forum_two_message.message_viewers.first.viewer_profile_id).to eq(profile_one.id)
+      expect(duplicate_forum_two_message.message_viewers.first.poster_profile_id).to eq(profile_one.id)
     end
   end
 
