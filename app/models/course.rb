@@ -14,7 +14,7 @@ class Course < ActiveRecord::Base
   # FIXME: https://stackoverflow.com/a/21898204/14269772
   do_not_validate_attachment_file_type :image
 
-  has_many :forums, -> { where(parent_type: 'F').order(:name) }, :class_name => 'Course'
+  has_many :forums, -> { where(parent_type: 'F').order(:name) }, class_name: 'Course'
   has_one :wall, as: :parent
   has_one :game
 
@@ -478,6 +478,16 @@ class Course < ActiveRecord::Base
   end
 
   def duplicate(params = {}, current_user = nil)
+    duplicate, pending_messages = build_duplicate(params)
+    persist_duplicate(duplicate, pending_messages)
+    Pusher["course-duplicate-#{current_user.id}"].trigger('complete', {}) if current_user
+
+    duplicate
+  end
+
+  # Builds the unsaved duplicate of this course (or forum), keeping messages in
+  # pending_messages because they can only be saved once their parent has an id
+  def build_duplicate(params = {})
     categories = {}
     outcomes = {}
 
@@ -485,7 +495,7 @@ class Course < ActiveRecord::Base
     duplicate.owner = owner
     duplicate.wall = wall.dup if wall
 
-    duplicate_messages = []
+    pending_messages = []
 
     if params[:name_ext]
       name = "#{duplicate.name} #{params[:name_ext]}"
@@ -515,22 +525,12 @@ class Course < ActiveRecord::Base
     end
 
     course_forum(owner.id).each do |forum|
-      duplicate.forums.push forum.duplicate
+      forum_duplicate, forum_pending_messages = forum.build_duplicate
+      duplicate.forums << forum_duplicate
+      pending_messages.concat(forum_pending_messages)
     end
 
-    messages.where(starred: true, archived: false, profile_id: owner.id).each do |message|
-      m = message.dup
-      m.wall = duplicate.wall
-      m.like = 0
-      m.target = duplicate
-      m.parent = duplicate
-      m.parent_type = 'C'
-      # NOTE: Unclear why this is required, but if it's not included then
-      # `target_type` ends up as 'Course' instead of 'C', and the message won't
-      # be included in .messages
-      m.target_type = duplicate.parent_type
-      duplicate_messages.push(m)
-    end
+    pending_messages.concat(build_duplicate_messages(duplicate))
 
     attachments.each do |attachment|
       next unless attachment.owner == duplicate.owner.profile
@@ -605,21 +605,36 @@ class Course < ActiveRecord::Base
       duplicate.tasks << t
     end
 
-    if current_user
-      duplicate.save
-      # NOTE: This is a bit hacky, previously we just did
-      # `duplicate.messages.push m` above, but some time between Rails 4 and
-      # Rails 7.1 this stopped working, so here we find ourselves
-      duplicate_messages.each do |m|
-        m.target = duplicate
-        # NOTE: Again, required in order for target_type to be 'C' instead of 'Course'
-        m.target_type = duplicate.parent_type
-        m.save
+    [duplicate, pending_messages]
+  end
+
+  def build_duplicate_messages(duplicate)
+    messages.where(starred: true, archived: false, profile_id: owner.id).map do |message|
+      m = message.dup
+      m.wall = duplicate.wall
+      m.like = 0
+      m.target = duplicate
+      m.parent = duplicate
+      # NOTE: Override default "Course" (is this right? We're not sure)
+      m.target_type = duplicate.parent_type
+      m.parent_type = duplicate.parent_type
+      [m, duplicate]
+    end
+  end
+
+  # Save pending duplicate course/forum, and initialise and save its pending messages
+  def persist_duplicate(duplicate, pending_messages)
+    Course.transaction do
+      duplicate.save!
+
+      pending_messages.each do |m, owning_duplicate|
+        m.target = owning_duplicate
+        m.parent = owning_duplicate
+        m.target_type = owning_duplicate.parent_type
+        m.parent_type = owning_duplicate.parent_type
+        m.save!
         MessageViewer.add(m.profile.id, m.id, m.parent_type, m.parent_id)
       end
-      Pusher["course-duplicate-#{current_user.id}"].trigger('complete', {})
-    else
-      duplicate
     end
   end
 
